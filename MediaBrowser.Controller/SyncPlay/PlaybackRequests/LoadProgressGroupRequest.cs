@@ -42,6 +42,16 @@ namespace MediaBrowser.Controller.SyncPlay.PlaybackRequests
         /// </summary>
         public GroupMemberLoadStage Stage { get; }
 
+        /// <summary>
+        /// Gets how many seconds of media the member has buffered ahead of its playback position, or null when unknown.
+        /// </summary>
+        public double? BufferedSeconds { get; init; }
+
+        /// <summary>
+        /// Gets how fast the member is downloading the media, in bytes per second, or null when unknown.
+        /// </summary>
+        public long? BytesPerSecond { get; init; }
+
         /// <inheritdoc />
         public override PlaybackRequestType Action { get; } = PlaybackRequestType.LoadProgress;
 
@@ -49,7 +59,7 @@ namespace MediaBrowser.Controller.SyncPlay.PlaybackRequests
         public override void Apply(IGroupStateContext context, IGroupState state, SessionInfo session, CancellationToken cancellationToken)
         {
             // Progress does not depend on, nor change, the state of the group.
-            context.UpdateLoadProgress(session, PlaylistItemId, Progress, Stage);
+            context.UpdateLoadProgress(session, this);
         }
     }
 }

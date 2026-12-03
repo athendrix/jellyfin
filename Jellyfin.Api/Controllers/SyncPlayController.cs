@@ -347,7 +347,11 @@ public class SyncPlayController : BaseJellyfinApiController
         var syncPlayRequest = new LoadProgressGroupRequest(
             requestData.PlaylistItemId,
             requestData.Progress,
-            requestData.Stage);
+            requestData.Stage)
+        {
+            BufferedSeconds = requestData.BufferedSeconds,
+            BytesPerSecond = requestData.BytesPerSecond
+        };
         _syncPlayManager.HandleRequest(currentSession, syncPlayRequest, CancellationToken.None);
         return NoContent();
     }

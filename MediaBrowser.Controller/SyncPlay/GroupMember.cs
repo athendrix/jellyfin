@@ -92,5 +92,73 @@ namespace MediaBrowser.Controller.SyncPlay
         /// </summary>
         /// <value>The time the session was last seen.</value>
         public long LastSeen { get; set; }
+
+        /// <summary>
+        /// Gets or sets the time, in <see cref="System.Environment.TickCount64"/> milliseconds, the session last made measurable progress
+        /// towards being ready: a new stage, more buffered, or the server transcoding further for it.
+        /// </summary>
+        /// <value>The time of the last progress.</value>
+        public long LastProgress { get; set; }
+
+        /// <summary>
+        /// Gets or sets the time, in <see cref="System.Environment.TickCount64"/> milliseconds, the session entered its current load stage.
+        /// </summary>
+        /// <value>The time the stage started.</value>
+        public long StageSince { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether the group stopped waiting for this session in the current waiting period,
+        /// because it made no progress for too long.
+        /// </summary>
+        /// <value><c>true</c> if the group no longer waits for the session.</value>
+        public bool WaitAbandoned { get; set; }
+
+        /// <summary>
+        /// Gets or sets how many seconds of media the session has buffered ahead of its position, or null when unknown.
+        /// </summary>
+        /// <value>The buffered seconds.</value>
+        public double? BufferedSeconds { get; set; }
+
+        /// <summary>
+        /// Gets or sets how fast the session downloads the media, in bytes per second, or null when unknown.
+        /// </summary>
+        /// <value>The download rate.</value>
+        public long? BytesPerSecond { get; set; }
+
+        /// <summary>
+        /// Gets or sets the last transcode position seen for the session, in ticks, to measure the transcode speed.
+        /// </summary>
+        /// <value>The transcode position.</value>
+        public long? TranscodeSampleTicks { get; set; }
+
+        /// <summary>
+        /// Gets or sets when <see cref="TranscodeSampleTicks"/> was taken, in <see cref="System.Environment.TickCount64"/> milliseconds.
+        /// </summary>
+        /// <value>The sample time.</value>
+        public long TranscodeSampleAt { get; set; }
+
+        /// <summary>
+        /// Gets or sets how fast the server transcodes for the session, as a multiple of real time, or null when unknown.
+        /// </summary>
+        /// <value>The transcode speed.</value>
+        public double? TranscodeSpeed { get; set; }
+
+        /// <summary>
+        /// Gets or sets the latest position the server has transcoded to for the session, in ticks, or null when unknown.
+        /// </summary>
+        /// <value>The transcode position.</value>
+        public long? TranscodePositionTicks { get; set; }
+
+        /// <summary>
+        /// Gets or sets the highest loading progress the session reported in its current stage.
+        /// </summary>
+        /// <value>The highest progress.</value>
+        public double ProgressHighWater { get; set; }
+
+        /// <summary>
+        /// Gets or sets the most buffered seconds the session reported in its current stage.
+        /// </summary>
+        /// <value>The highest buffered seconds.</value>
+        public double BufferedHighWater { get; set; }
     }
 }

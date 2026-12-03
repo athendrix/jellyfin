@@ -100,6 +100,10 @@ namespace Emby.Server.Implementations.SyncPlay
 
         private bool _waitStatusPending;
 
+        private Guid _runTimeCacheItemId;
+
+        private long? _runTimeCacheTicks;
+
         /// <summary>
         /// Initializes a new instance of the <see cref="Group" /> class.
         /// </summary>
@@ -172,23 +176,23 @@ namespace Emby.Server.Implementations.SyncPlay
                     return null;
                 }
 
-                // The group gives up only once every member it waits for has gone quiet: a member that
-                // keeps reporting progress is slow, not lost, and the group keeps waiting for it.
-                long? lastSign = null;
+                // The group waits for a member for as long as it makes measurable progress. Merely reporting is not
+                // enough: a member stuck in the same place keeps reporting, and the group would wait for it forever.
+                long? earliest = null;
                 foreach (var member in _participants.Values)
                 {
-                    if (member.IsBuffering && !member.IgnoreGroupWait)
+                    if (IsBlocking(member))
                     {
-                        lastSign = Math.Max(lastSign ?? long.MinValue, member.LastSeen);
+                        earliest = Math.Min(earliest ?? long.MaxValue, member.LastProgress + GroupWaitTimeout);
                     }
                 }
 
-                if (lastSign is null)
+                if (earliest is null)
                 {
                     return null;
                 }
 
-                return Math.Min(lastSign.Value + GroupWaitTimeout, _waitStartedAt.Value + MaxGroupWait);
+                return Math.Min(earliest.Value, _waitStartedAt.Value + MaxGroupWait);
             }
         }
 
@@ -252,7 +256,9 @@ namespace Emby.Server.Implementations.SyncPlay
                 {
                     Ping = DefaultPing,
                     IsBuffering = false,
-                    LastSeen = Environment.TickCount64
+                    LastSeen = Environment.TickCount64,
+                    LastProgress = Environment.TickCount64,
+                    StageSince = Environment.TickCount64
                 });
 
             _participantSessions[session.Id] = session;
@@ -575,32 +581,65 @@ namespace Emby.Server.Implementations.SyncPlay
         }
 
         /// <inheritdoc />
-        public void UpdateLoadProgress(SessionInfo session, Guid playlistItemId, double? progress, GroupMemberLoadStage stage)
+        public void UpdateLoadProgress(SessionInfo session, LoadProgressGroupRequest report)
         {
+            ArgumentNullException.ThrowIfNull(report);
+
             if (!_participants.TryGetValue(session.Id, out GroupMember member))
             {
                 return;
             }
 
             // A report about another item is left over from before the queue changed.
-            if (!playlistItemId.Equals(PlayQueue.GetPlayingItemPlaylistId()))
+            if (!report.PlaylistItemId.Equals(PlayQueue.GetPlayingItemPlaylistId()))
             {
                 return;
             }
 
-            // Every report is a sign of life, which keeps the group waiting for a member that is slow but working.
-            member.LastSeen = Environment.TickCount64;
+            var now = Environment.TickCount64;
+            member.LastSeen = now;
 
             // Readiness is decided by the ready and buffering requests, progress only describes the way there.
+            var stage = report.Stage;
             if (!member.IsBuffering || stage == GroupMemberLoadStage.Ready || !Enum.IsDefined(stage))
             {
                 return;
             }
 
-            member.LoadStage = stage;
-            member.LoadProgress = progress is null || double.IsNaN(progress.Value)
+            if (member.LoadStage != stage)
+            {
+                member.LoadStage = stage;
+                StartStage(member, now);
+            }
+
+            var progress = report.Progress;
+            member.LoadProgress = progress is null || !double.IsFinite(progress.Value)
                 ? null
                 : Math.Clamp(progress.Value, 0, 1);
+            if (member.LoadProgress > member.ProgressHighWater + 0.005)
+            {
+                member.ProgressHighWater = member.LoadProgress.Value;
+                member.LastProgress = now;
+            }
+
+            var buffered = report.BufferedSeconds;
+            member.BufferedSeconds = buffered is null || !double.IsFinite(buffered.Value)
+                ? null
+                : Math.Clamp(buffered.Value, 0, 24 * 3600);
+            if (member.BufferedSeconds > member.BufferedHighWater + 0.25)
+            {
+                member.BufferedHighWater = member.BufferedSeconds.Value;
+                member.LastProgress = now;
+            }
+
+            member.BytesPerSecond = report.BytesPerSecond is > 0 ? report.BytesPerSecond : null;
+            if (member.BytesPerSecond is not null)
+            {
+                // Data is arriving: the member is moving forward even when its player cannot say how far.
+                member.LastProgress = now;
+            }
+
+            SampleTranscode(member, now);
         }
 
         /// <inheritdoc />
@@ -622,8 +661,10 @@ namespace Emby.Server.Implementations.SyncPlay
         {
             if (_participants.TryGetValue(session.Id, out GroupMember value))
             {
+                var now = Environment.TickCount64;
+                var wasBuffering = value.IsBuffering;
                 value.IsBuffering = isBuffering;
-                value.LastSeen = Environment.TickCount64;
+                value.LastSeen = now;
                 if (isBuffering)
                 {
                     if (value.LoadStage is GroupMemberLoadStage.Ready or GroupMemberLoadStage.Unknown)
@@ -631,11 +672,19 @@ namespace Emby.Server.Implementations.SyncPlay
                         value.LoadStage = GroupMemberLoadStage.Buffering;
                         value.LoadProgress = null;
                     }
+
+                    // Only starting to buffer counts as progress. A member that the group keeps correcting stays buffering,
+                    // and must not keep the group waiting by going round in circles.
+                    if (!wasBuffering)
+                    {
+                        StartStage(value, now);
+                    }
                 }
                 else
                 {
                     value.LoadStage = GroupMemberLoadStage.Ready;
                     value.LoadProgress = 1;
+                    value.WaitAbandoned = false;
                 }
             }
 
@@ -652,6 +701,8 @@ namespace Emby.Server.Implementations.SyncPlay
                 session.LastSeen = now;
                 session.LoadStage = isBuffering ? GroupMemberLoadStage.Loading : GroupMemberLoadStage.Ready;
                 session.LoadProgress = isBuffering ? null : 1;
+                session.WaitAbandoned = false;
+                StartStage(session, now);
             }
 
             // Resetting the status of every session starts a new waiting period.
@@ -663,7 +714,7 @@ namespace Emby.Server.Implementations.SyncPlay
         {
             foreach (var session in _participants.Values)
             {
-                if (session.IsBuffering && !session.IgnoreGroupWait)
+                if (IsBlocking(session))
                 {
                     return true;
                 }
@@ -877,42 +928,68 @@ namespace Emby.Server.Implementations.SyncPlay
                 PublishWaitStatus(false, cancellationToken);
             }
 
+            var now = Environment.TickCount64;
+            foreach (var member in _participants.Values.Where(IsBlocking))
+            {
+                // The server transcoding further for a member is progress too, even between its reports.
+                SampleTranscode(member, now);
+            }
+
             var deadline = GroupWaitDeadline;
-            if (deadline is null || deadline > Environment.TickCount64)
+            if (deadline is null || deadline > now)
             {
                 return;
             }
-
-            var waitedFor = Environment.TickCount64 - (_waitStartedAt ?? Environment.TickCount64);
-            _waitStartedAt = null;
-            _waitStartedAtUtc = null;
 
             if (_state is not WaitingGroupState waitingState)
             {
+                _waitStartedAt = null;
+                _waitStartedAtUtc = null;
                 return;
             }
 
-            var blockingSessions = _participantSessions
-                .Values
-                .Where(participant => _participants.TryGetValue(participant.Id, out var member)
-                    && member.IsBuffering
-                    && !member.IgnoreGroupWait)
+            // Give up on the members that stopped making progress (or on everyone, past the maximum wait),
+            // and keep waiting for the others for as long as they move forward.
+            var waitedFor = now - (_waitStartedAt ?? now);
+            var waitedTooLong = waitedFor >= MaxGroupWait;
+            var expired = _participants.Values
+                .Where(member => IsBlocking(member) && (waitedTooLong || member.LastProgress + GroupWaitTimeout <= now))
                 .ToList();
-
-            if (blockingSessions.Count == 0)
+            if (expired.Count == 0)
             {
                 return;
             }
 
-            // The recovery below is broadcast to the whole group, so it does not matter which of
-            // the sessions that kept the group waiting is the one acting on the group's behalf.
-            var session = blockingSessions[0];
+            foreach (var member in expired)
+            {
+                member.WaitAbandoned = true;
+                _logger.LogWarning(
+                    "Group {GroupId} stops waiting for session {SessionId}: it is {Stage} and made no progress for {Stalled} ms.",
+                    GroupId.ToString(),
+                    member.SessionId,
+                    member.LoadStage,
+                    now - member.LastProgress);
+            }
+
+            if (IsBuffering())
+            {
+                PublishWaitStatus(true, cancellationToken);
+                return;
+            }
+
+            _waitStartedAt = null;
+            _waitStartedAtUtc = null;
+
+            if (!_participantSessions.TryGetValue(expired[0].SessionId, out var session))
+            {
+                return;
+            }
 
             _logger.LogWarning(
-                "Group {GroupId} waited {Waited} ms for session(s) {SessionIds} to report ready and they stopped responding, giving up on them.",
+                "Group {GroupId} waited {Waited} ms and carries on without session(s) {SessionIds}.",
                 GroupId.ToString(),
                 waitedFor,
-                string.Join(", ", blockingSessions.Select(participant => participant.Id)));
+                string.Join(", ", expired.Select(member => member.SessionId)));
 
             if (waitingState.ResumePlaying)
             {
@@ -996,8 +1073,19 @@ namespace Emby.Server.Implementations.SyncPlay
 
             if (_waitStartedAt is null || startNewWaitingPeriod)
             {
-                _waitStartedAt = Environment.TickCount64;
+                var now = Environment.TickCount64;
+                _waitStartedAt = now;
                 _waitStartedAtUtc = DateTime.UtcNow;
+
+                // Giving up on a member lasts for one waiting period, and everyone starts the new one with a clean slate.
+                foreach (var member in _participants.Values)
+                {
+                    member.WaitAbandoned = false;
+                    if (member.IsBuffering)
+                    {
+                        member.LastProgress = Math.Max(member.LastProgress, now);
+                    }
+                }
             }
         }
 
@@ -1010,18 +1098,163 @@ namespace Emby.Server.Implementations.SyncPlay
             var now = Environment.TickCount64;
             var isWaiting = _state.Type == GroupStateType.Waiting;
             var members = _participants.Values
-                .Select(member => new GroupMemberStatusDto(
-                    member.UserName,
-                    // The device name is chosen by the client; keep it short.
-                    member.DeviceName is { Length: > 64 } ? member.DeviceName[..64] : member.DeviceName,
-                    !member.IsBuffering,
-                    member.IgnoreGroupWait,
-                    member.IsBuffering ? member.LoadStage : GroupMemberLoadStage.Ready,
-                    member.IsBuffering ? member.LoadProgress : 1,
-                    isWaiting && member.IsBuffering && !member.IgnoreGroupWait && now - member.LastSeen > GroupWaitTimeout / 2))
+                .Select(member => BuildMemberStatus(member, isWaiting, now))
                 .ToList();
 
             return new GroupWaitStatusDto(_state.Type, isWaiting ? _waitStartedAtUtc : null, members);
+        }
+
+        /// <summary>
+        /// Whether the group waits for a member before it plays.
+        /// </summary>
+        /// <param name="member">The member.</param>
+        /// <returns><c>true</c> if the group waits for the member.</returns>
+        private static bool IsBlocking(GroupMember member)
+            => member.IsBuffering && !member.IgnoreGroupWait && !member.WaitAbandoned;
+
+        /// <summary>
+        /// Rounds a download rate to two significant digits, so that small changes do not cause updates.
+        /// </summary>
+        /// <param name="rate">The rate.</param>
+        /// <returns>The rounded rate.</returns>
+        private static long? RoundRate(long? rate)
+        {
+            if (rate is not > 0)
+            {
+                return null;
+            }
+
+            var scale = (long)Math.Pow(10, Math.Max(0, Math.Floor(Math.Log10(rate.Value)) - 1));
+            return rate.Value / scale * scale;
+        }
+
+        /// <summary>
+        /// Records that a member entered a new load stage, which counts as progress.
+        /// </summary>
+        /// <param name="member">The member.</param>
+        /// <param name="now">The current time, in <see cref="Environment.TickCount64"/> milliseconds.</param>
+        private static void StartStage(GroupMember member, long now)
+        {
+            member.StageSince = now;
+            member.LastProgress = now;
+            member.ProgressHighWater = 0;
+            member.BufferedHighWater = 0;
+            member.BufferedSeconds = null;
+            member.BytesPerSecond = null;
+        }
+
+        /// <summary>
+        /// Gets the run time of the playing item, in ticks.
+        /// </summary>
+        /// <returns>The run time, or null when unknown.</returns>
+        private long? GetPlayingRunTimeTicks()
+        {
+            var itemId = PlayQueue.GetPlayingItemId();
+            if (itemId.IsEmpty())
+            {
+                return null;
+            }
+
+            if (!_runTimeCacheItemId.Equals(itemId))
+            {
+                _runTimeCacheItemId = itemId;
+                _runTimeCacheTicks = _libraryManager.GetItemById(itemId)?.RunTimeTicks;
+            }
+
+            return _runTimeCacheTicks is > 0 ? _runTimeCacheTicks : null;
+        }
+
+        /// <summary>
+        /// Reads how far the server has transcoded for a member, which tells whether a slow member waits for the server.
+        /// </summary>
+        /// <param name="member">The member.</param>
+        /// <param name="now">The current time, in <see cref="Environment.TickCount64"/> milliseconds.</param>
+        private void SampleTranscode(GroupMember member, long now)
+        {
+            var info = _participantSessions.TryGetValue(member.SessionId, out var session) ? session.TranscodingInfo : null;
+            var runTimeTicks = GetPlayingRunTimeTicks();
+            if (info?.CompletionPercentage is not { } percent || !double.IsFinite(percent) || runTimeTicks is null)
+            {
+                member.TranscodePositionTicks = null;
+                member.TranscodeSampleTicks = null;
+                member.TranscodeSpeed = null;
+                return;
+            }
+
+            var position = (long)(runTimeTicks.Value * Math.Clamp(percent, 0, 100) / 100);
+            var previous = member.TranscodePositionTicks;
+            member.TranscodePositionTicks = position;
+
+            if (member.TranscodeSampleTicks is null || position < member.TranscodeSampleTicks)
+            {
+                // A first sample, or a new transcode that started further back.
+                member.TranscodeSampleTicks = position;
+                member.TranscodeSampleAt = now;
+                member.TranscodeSpeed = null;
+                return;
+            }
+
+            if (previous is not null && position > previous)
+            {
+                member.LastProgress = now;
+            }
+
+            var elapsed = now - member.TranscodeSampleAt;
+            if (elapsed >= 2000)
+            {
+                member.TranscodeSpeed = (double)(position - member.TranscodeSampleTicks.Value) / TimeSpan.TicksPerMillisecond / elapsed;
+                member.TranscodeSampleTicks = position;
+                member.TranscodeSampleAt = now;
+            }
+        }
+
+        /// <summary>
+        /// Builds the status of one member.
+        /// </summary>
+        /// <param name="member">The member.</param>
+        /// <param name="isWaiting">Whether the group is waiting.</param>
+        /// <param name="now">The current time, in <see cref="Environment.TickCount64"/> milliseconds.</param>
+        /// <returns>The status.</returns>
+        private GroupMemberStatusDto BuildMemberStatus(GroupMember member, bool isWaiting, long now)
+        {
+            var loading = isWaiting && member.IsBuffering;
+            var blocking = isWaiting && IsBlocking(member);
+            var info = loading && _participantSessions.TryGetValue(member.SessionId, out var session) ? session.TranscodingInfo : null;
+
+            double? giveUpIn = null;
+            if (blocking)
+            {
+                var deadline = member.LastProgress + GroupWaitTimeout;
+                if (_waitStartedAt is not null)
+                {
+                    deadline = Math.Min(deadline, _waitStartedAt.Value + MaxGroupWait);
+                }
+
+                giveUpIn = Math.Max(0, deadline - now) / 1000.0;
+            }
+
+            return new GroupMemberStatusDto(
+                member.UserName,
+                // The device name is chosen by the client; keep it short.
+                member.DeviceName is { Length: > 64 } ? member.DeviceName[..64] : member.DeviceName,
+                !member.IsBuffering,
+                member.IgnoreGroupWait,
+                member.IsBuffering ? member.LoadStage : GroupMemberLoadStage.Ready,
+                member.IsBuffering ? member.LoadProgress : 1,
+                blocking && now - member.LastSeen > GroupWaitTimeout / 2)
+            {
+                SecondsInStage = loading ? Math.Max(0, now - member.StageSince) / 1000.0 : null,
+                SecondsSinceProgress = loading ? Math.Max(0, now - member.LastProgress) / 1000.0 : null,
+                SecondsUntilGiveUp = giveUpIn,
+                IsAbandoned = loading && member.WaitAbandoned,
+                BufferedSeconds = loading ? member.BufferedSeconds : null,
+                BytesPerSecond = loading ? member.BytesPerSecond : null,
+                IsTranscodingVideo = info is null ? null : !info.IsVideoDirect,
+                TranscodeSpeed = info is null ? null : member.TranscodeSpeed,
+                TranscodedAheadSeconds = info is null || member.TranscodePositionTicks is null
+                    ? null
+                    : (double)(member.TranscodePositionTicks.Value - PositionTicks) / TimeSpan.TicksPerSecond
+            };
         }
 
         /// <summary>
@@ -1043,11 +1276,13 @@ namespace Emby.Server.Implementations.SyncPlay
             // progress alone changes often and is throttled.
             var structure = string.Join(
                 '|',
-                status.Members.Select(m => $"{m.UserName}/{m.DeviceName}/{m.IsReady}/{m.IsIgnoringWait}/{m.IsStalled}"))
+                status.Members.Select(m => $"{m.UserName}/{m.DeviceName}/{m.IsReady}/{m.IsIgnoringWait}/{m.IsStalled}/{m.IsAbandoned}/{m.IsTranscodingVideo}"))
                 + "|" + status.State + "|" + status.WaitingSince?.Ticks;
             var progress = string.Join(
                 '|',
-                status.Members.Select(m => $"{m.Stage}/{(m.Progress is null ? "-" : Math.Round(m.Progress.Value, 2).ToString(System.Globalization.CultureInfo.InvariantCulture))}"));
+                _participants.Values.Select(m => string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"{m.LoadStage}/{m.LoadProgress:0.00}/{m.BufferedSeconds:0.0}/{RoundRate(m.BytesPerSecond)}/{m.TranscodeSpeed:0.0}/{m.TranscodePositionTicks / TimeSpan.TicksPerSecond}/{m.LastProgress}/{m.StageSince}")));
 
             var structureChanged = !string.Equals(structure, _lastWaitStatusStructure, StringComparison.Ordinal);
             var progressChanged = !string.Equals(progress, _lastWaitStatusProgress, StringComparison.Ordinal);

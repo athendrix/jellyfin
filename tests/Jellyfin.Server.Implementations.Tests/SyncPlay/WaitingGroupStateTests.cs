@@ -334,15 +334,15 @@ public class WaitingGroupStateTests
         group.HandleRequest(harness.First, new ReadyGroupRequest(DateTime.UtcNow, 0, false, playlistItemId), CancellationToken.None);
         Assert.Equal(GroupStateType.Waiting, group.GetInfo().State);
 
-        // The second member takes far longer than the stall timeout, but keeps saying it is working.
+        // The second member takes far longer than the stall timeout, but keeps buffering more.
         var until = DateTime.UtcNow.AddMilliseconds(5 * 200);
-        var progress = 0.0;
+        var buffered = 0.0;
         while (DateTime.UtcNow < until)
         {
-            progress = Math.Min(1, progress + 0.05);
+            buffered += 0.5;
             group.HandleRequest(
                 harness.Second,
-                new LoadProgressGroupRequest(playlistItemId, progress, GroupMemberLoadStage.Loading),
+                new LoadProgressGroupRequest(playlistItemId, Math.Min(1, buffered / 100), GroupMemberLoadStage.Loading) { BufferedSeconds = buffered },
                 CancellationToken.None);
             harness.PumpGroupWaitTimeout();
             await Task.Delay(40, TestContext.Current.CancellationToken);
@@ -355,6 +355,9 @@ public class WaitingGroupStateTests
         Assert.False(second.IsReady);
         Assert.Equal(GroupMemberLoadStage.Loading, second.Stage);
         Assert.NotNull(second.Progress);
+        Assert.NotNull(second.BufferedSeconds);
+        Assert.NotNull(second.SecondsUntilGiveUp);
+        Assert.False(second.IsAbandoned);
         Assert.True(status.Members.Single(m => m.UserName == "first").IsReady);
         Assert.NotNull(status.WaitingSince);
 
@@ -377,6 +380,70 @@ public class WaitingGroupStateTests
             CancellationToken.None);
 
         await harness.WaitForState(GroupStateType.Playing);
+    }
+
+    [Fact]
+    public async Task LoadProgress_MemberReportsButMakesNoProgress_GroupGivesUpOnIt()
+    {
+        var harness = new GroupHarness(groupWaitTimeout: 200);
+        var group = harness.Group;
+
+        group.HandleRequest(harness.First, new PlayGroupRequest(new[] { Guid.NewGuid() }, 0, 0), CancellationToken.None);
+        var playlistItemId = group.PlayQueue.GetPlayingItemPlaylistId();
+        group.HandleRequest(harness.First, new ReadyGroupRequest(DateTime.UtcNow, 0, false, playlistItemId), CancellationToken.None);
+
+        // A member stuck in the same place keeps reporting, which alone must not hold the group.
+        var until = DateTime.UtcNow.AddSeconds(5);
+        while (group.GetInfo().State == GroupStateType.Waiting && DateTime.UtcNow < until)
+        {
+            group.HandleRequest(
+                harness.Second,
+                new LoadProgressGroupRequest(playlistItemId, 0.3, GroupMemberLoadStage.Seeking) { BufferedSeconds = 3 },
+                CancellationToken.None);
+            harness.PumpGroupWaitTimeout();
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
+
+        Assert.NotEqual(GroupStateType.Waiting, group.GetInfo().State);
+    }
+
+    [Fact]
+    public async Task LoadProgress_OneMemberStuck_GroupKeepsWaitingForTheOneThatProgresses()
+    {
+        var harness = new GroupHarness(groupWaitTimeout: 200);
+        var group = harness.Group;
+        var third = harness.NewSession("third");
+        group.SessionJoin(third, new JoinGroupRequest(group.GroupId), CancellationToken.None);
+
+        group.HandleRequest(harness.First, new PlayGroupRequest(new[] { Guid.NewGuid() }, 0, 0), CancellationToken.None);
+        var playlistItemId = group.PlayQueue.GetPlayingItemPlaylistId();
+        group.HandleRequest(harness.First, new ReadyGroupRequest(DateTime.UtcNow, 0, false, playlistItemId), CancellationToken.None);
+
+        var until = DateTime.UtcNow.AddMilliseconds(4 * 200);
+        var buffered = 0.0;
+        while (DateTime.UtcNow < until)
+        {
+            buffered += 0.5;
+            group.HandleRequest(
+                harness.Second,
+                new LoadProgressGroupRequest(playlistItemId, null, GroupMemberLoadStage.Loading) { BufferedSeconds = buffered },
+                CancellationToken.None);
+            group.HandleRequest(
+                third,
+                new LoadProgressGroupRequest(playlistItemId, null, GroupMemberLoadStage.Loading),
+                CancellationToken.None);
+            harness.PumpGroupWaitTimeout();
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(GroupStateType.Waiting, group.GetInfo().State);
+        var status = group.GetWaitStatus();
+        Assert.True(status.Members.Single(m => m.UserName == "third").IsAbandoned);
+        Assert.False(status.Members.Single(m => m.UserName == "second").IsAbandoned);
+
+        // Once the member that progressed is ready, the group plays without the stuck one.
+        group.HandleRequest(harness.Second, new ReadyGroupRequest(DateTime.UtcNow, 0, false, playlistItemId), CancellationToken.None);
+        Assert.Equal(GroupStateType.Playing, group.GetInfo().State);
     }
 
     [Fact]
